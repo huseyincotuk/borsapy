@@ -56,6 +56,7 @@ __all__ = [
     "calculate_avwap_bands",
     "calculate_avwap_sigma_bands",
     "calculate_vwap",
+    "calculate_volume_profile",
     "calculate_adx",
     "calculate_supertrend",
     "calculate_hhv",
@@ -734,6 +735,255 @@ def calculate_avwap_sigma_bands(
         },
         index=df.index,
     )
+
+
+# =============================================================================
+# Volume Profile (W3j) — POC / value area / HVN-LVN
+# =============================================================================
+
+#: Kabul edilen hacim dağıtım yöntemleri (W3j). TEK KAYNAK.
+_VP_METHODS: tuple[str, ...] = ("uniform", "close", "typical")
+
+
+def _vp_bin_index(
+    prices: np.ndarray, price_low: float, bin_width: float, bins: int
+) -> np.ndarray:
+    """Fiyatların kova indeksi — **TEK KOVA KURALI** (W3j).
+
+    Kova ``i`` aralığı ``[price_low + i·w, price_low + (i+1)·w)`` — **sol
+    kapalı, sağ açık**; son kova sağ kapalı (``price_high`` dahil). Kural
+    yalnız burada yazılıdır; hacim dağıtımı da VA/HVN/LVN de aynı indeksi
+    kullanır.
+    """
+    raw = np.floor((np.asarray(prices, dtype="float64") - price_low) / bin_width)
+    # Üst sınır (price_high) tam sınırda (raw == bins) son kovaya düşer.
+    return np.clip(raw, 0, bins - 1).astype(np.int64)
+
+
+def calculate_volume_profile(
+    df: pd.DataFrame,
+    *,
+    bins: int = 50,
+    method: str = "uniform",
+    value_area_pct: float = 0.70,
+    hvn_pct: float = 0.70,
+    lvn_pct: float = 0.30,
+) -> dict:
+    """Hacim Profili — POC, %70 value area ve HVN/LVN düğümleri.
+
+    Fiyat ekseni ``[Low.min(), High.max()]`` aralığına eşit genişlikte
+    ``bins`` kovaya bölünür ve her barın hacmi bu kovalara dağıtılır.
+
+    Dağıtım yöntemleri (``method``):
+
+    * ``"uniform"`` (varsayılan) — bar hacmi, ``[Low, High]`` aralığıyla
+      örtüşen kovalara örtüşme uzunluğu oranında bölünür (toplam korunur).
+    * ``"close"`` — barın tüm hacmi ``Close`` fiyatının kovasına.
+    * ``"typical"`` — barın tüm hacmi ``(High + Low + Close) / 3`` kovasına.
+
+    Bar aralığı tek kovaya düşerse üç yöntem aynı sonucu verir.
+
+    Args:
+        df: DataFrame with ``High``/``Low``/``Close``/``Volume``.
+        bins: Kova sayısı (varsayılan 50; ``< 5`` → ``ValueError``).
+        method: ``"uniform"`` | ``"close"`` | ``"typical"``.
+        value_area_pct: Value area hedef oranı (varsayılan 0.70).
+        hvn_pct: HVN eşiği — ``≥ hvn_pct × POC hacmi`` (varsayılan 0.70).
+        lvn_pct: LVN eşiği — ``≤ lvn_pct × POC hacmi`` (varsayılan 0.30).
+
+    Returns:
+        JSON-serileştirilebilir sözlük: künye (``bins``/``method``/
+        ``value_area_pct``), aralık (``price_low``/``price_high``/
+        ``bin_width``), ``poc_price``/``poc_volume``, ``va_low``/``va_high``/
+        ``va_volume``/``va_pct_actual``, ``hvn``/``lvn`` (artan fiyat),
+        ``profile`` (kova sözlükleri), ``total_volume``, ``barlar``,
+        ``atlanan_bar`` ve ``kaynak="volume_profile.v1"``.
+
+    Raises:
+        ValueError: Eksik sütun, boş DataFrame, kullanılabilir bar yok,
+            ``bins < 5``, sıfır fiyat aralığı, sıfır/negatif toplam hacim,
+            geçersiz ``method`` veya aralık dışı oran parametresi.
+
+    Notes:
+        Saf fonksiyon: girdi DataFrame mutasyona uğratılmaz. NaN satırlar
+        atlanır ve ``atlanan_bar`` ile sayılır (sessiz atma yok).
+        Fail-loud: eksik sütun/boş veri durumunda sessiz NaN dönülmez.
+    """
+    if method not in _VP_METHODS:
+        raise ValueError(
+            f"calculate_volume_profile: invalid method {method!r}; "
+            f"expected one of {_VP_METHODS}"
+        )
+    if not isinstance(bins, int) or isinstance(bins, bool):
+        raise ValueError(f"calculate_volume_profile: bins must be int, got {bins!r}")
+    if bins < 5:
+        raise ValueError(f"calculate_volume_profile: bins must be >= 5, got {bins}")
+    if not 0.0 < value_area_pct <= 1.0:
+        raise ValueError(
+            "calculate_volume_profile: value_area_pct must be in (0, 1], "
+            f"got {value_area_pct!r}"
+        )
+    if hvn_pct < 0.0 or lvn_pct < 0.0:
+        raise ValueError(
+            "calculate_volume_profile: hvn_pct/lvn_pct must be >= 0, "
+            f"got {hvn_pct!r}/{lvn_pct!r}"
+        )
+
+    required = ["High", "Low", "Close", "Volume"]
+    missing = [col for col in required if col not in df.columns]
+    if missing:
+        raise ValueError(f"calculate_volume_profile: missing required columns {missing}")
+    if len(df) == 0:
+        raise ValueError("calculate_volume_profile: empty DataFrame")
+
+    # Kopya üzerinde çalış — girdi mutasyona uğramaz.
+    data = df[required].astype("float64")
+    mask = data.notna().all(axis=1)
+    atlanan_bar = int((~mask).sum())
+    data = data[mask]
+    if len(data) == 0:
+        raise ValueError(
+            "calculate_volume_profile: no usable bars (all rows contain NaN)"
+        )
+
+    lows = data["Low"].to_numpy(dtype="float64")
+    highs = data["High"].to_numpy(dtype="float64")
+    closes = data["Close"].to_numpy(dtype="float64")
+    volumes = data["Volume"].to_numpy(dtype="float64")
+
+    total_volume = float(volumes.sum())
+    if not np.isfinite(total_volume) or total_volume <= 0.0:
+        raise ValueError(
+            "calculate_volume_profile: total volume must be positive and finite, "
+            f"got {total_volume!r}"
+        )
+
+    price_low = float(lows.min())
+    price_high = float(highs.max())
+    span = price_high - price_low
+    if not np.isfinite(span) or span <= 0.0:
+        raise ValueError(
+            "calculate_volume_profile: zero price range (all bars at one price)"
+        )
+
+    bin_width = span / bins
+    # Kova kenarları — kural _vp_bin_index ile aynı (tek yer).
+    edges = price_low + np.arange(bins + 1, dtype="float64") * bin_width
+    edges[-1] = price_high  # yuvarlama artığını kapat
+
+    profile_volume = np.zeros(bins, dtype="float64")
+
+    if method == "uniform":
+        for lo, hi, vol in zip(lows, highs, volumes, strict=True):
+            if hi <= lo:
+                # Tek fiyatlı bar: aralık yok, kapsayan kovaya tamamı.
+                idx = int(_vp_bin_index(np.array([lo]), price_low, bin_width, bins)[0])
+                profile_volume[idx] += vol
+                continue
+            overlap = np.minimum(edges[1:], hi) - np.maximum(edges[:-1], lo)
+            np.clip(overlap, 0.0, None, out=overlap)
+            covered = float(overlap.sum())
+            if covered <= 0.0:
+                idx = int(_vp_bin_index(np.array([lo]), price_low, bin_width, bins)[0])
+                profile_volume[idx] += vol
+            else:
+                # Örtüşme uzunluğuna orantılı — toplam hacim korunur.
+                profile_volume += vol * overlap / covered
+    elif method == "close":
+        idx = _vp_bin_index(closes, price_low, bin_width, bins)
+        np.add.at(profile_volume, idx, volumes)
+    else:  # "typical"
+        typical = (highs + lows + closes) / 3.0
+        idx = _vp_bin_index(typical, price_low, bin_width, bins)
+        np.add.at(profile_volume, idx, volumes)
+
+    mids = edges[:-1] + bin_width / 2.0
+
+    # POC — en yüksek hacim; beraberlikte DÜŞÜK fiyatlı (küçük indeks) kazanır.
+    poc_index = int(np.argmax(profile_volume))
+    poc_volume = float(profile_volume[poc_index])
+    poc_price = float(mids[poc_index])
+
+    def _mid(i: int) -> float:
+        return float(mids[i])
+
+    # Value area — POC'tan komşulara genişle.
+    target = value_area_pct * total_volume
+    left = poc_index
+    right = poc_index
+    va_volume = poc_volume
+    while va_volume < target and (left > 0 or right < bins - 1):
+        left_vol = profile_volume[left - 1] if left > 0 else None
+        right_vol = profile_volume[right + 1] if right < bins - 1 else None
+        if left_vol is None:
+            take_left = False
+        elif right_vol is None:
+            take_left = True
+        elif left_vol > right_vol:
+            take_left = True
+        elif right_vol > left_vol:
+            take_left = False
+        else:
+            # Eşitlik: POC'a yakın olan; yine eşitse düşük fiyat (sol).
+            dist_left = poc_index - (left - 1)
+            dist_right = (right + 1) - poc_index
+            take_left = dist_left <= dist_right
+        if take_left:
+            left -= 1
+            va_volume += float(profile_volume[left])
+        else:
+            right += 1
+            va_volume += float(profile_volume[right])
+
+    va_low = float(edges[left])
+    va_high = float(edges[right + 1])
+    va_pct_actual = va_volume / total_volume
+
+    # HVN/LVN — yalnız iç kovalar yerel ekstremum sayılır (kenarlar hariç).
+    hvn: list[float] = []
+    lvn: list[float] = []
+    hvn_threshold = hvn_pct * poc_volume
+    lvn_threshold = lvn_pct * poc_volume
+    for i in range(1, bins - 1):
+        current = profile_volume[i]
+        prev_vol = profile_volume[i - 1]
+        next_vol = profile_volume[i + 1]
+        if current > prev_vol and current > next_vol and current >= hvn_threshold:
+            hvn.append(_mid(i))
+        if current < prev_vol and current < next_vol and current <= lvn_threshold:
+            lvn.append(_mid(i))
+
+    profile = tuple(
+        {
+            "low": float(edges[i]),
+            "high": float(edges[i + 1]),
+            "mid": _mid(i),
+            "volume": float(profile_volume[i]),
+        }
+        for i in range(bins)
+    )
+
+    return {
+        "bins": bins,
+        "method": method,
+        "value_area_pct": float(value_area_pct),
+        "price_low": price_low,
+        "price_high": price_high,
+        "bin_width": float(bin_width),
+        "poc_price": poc_price,
+        "poc_volume": poc_volume,
+        "va_low": va_low,
+        "va_high": va_high,
+        "va_volume": float(va_volume),
+        "va_pct_actual": float(va_pct_actual),
+        "hvn": tuple(hvn),
+        "lvn": tuple(lvn),
+        "profile": profile,
+        "total_volume": total_volume,
+        "barlar": int(len(data)),
+        "atlanan_bar": atlanan_bar,
+        "kaynak": "volume_profile.v1",
+    }
 
 
 def calculate_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -1471,6 +1721,36 @@ class TechnicalAnalyzer:
     def vwap(self) -> pd.Series:
         """Calculate Volume Weighted Average Price."""
         return calculate_vwap(self._df)
+
+    def volume_profile(
+        self,
+        *,
+        bins: int = 50,
+        method: str = "uniform",
+        value_area_pct: float = 0.70,
+        hvn_pct: float = 0.70,
+        lvn_pct: float = 0.30,
+    ) -> dict:
+        """Calculate the volume profile (POC / value area / HVN-LVN).
+
+        Args:
+            bins: Number of price bins (>= 5).
+            method: Volume distribution method (uniform|close|typical).
+            value_area_pct: Value-area target ratio.
+            hvn_pct: High-volume-node threshold (fraction of POC volume).
+            lvn_pct: Low-volume-node threshold (fraction of POC volume).
+
+        Returns:
+            The :func:`calculate_volume_profile` dictionary.
+        """
+        return calculate_volume_profile(
+            self._df,
+            bins=bins,
+            method=method,
+            value_area_pct=value_area_pct,
+            hvn_pct=hvn_pct,
+            lvn_pct=lvn_pct,
+        )
 
     def avwap(
         self,
