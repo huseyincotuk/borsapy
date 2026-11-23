@@ -26,6 +26,12 @@ docs/alert_system_plan.md
 !pyproject.json
 !package.json
 
+# Test fixtures are EVIDENCE, not output: they must be versioned.
+# Reason (23.11.2026): a corrupted fixture (aof_thyao_2026_11.json overwritten
+# with GARAN data) stayed invisible in `git status` because *.json was ignored;
+# only test pins caught it. Pins cannot restore what git never stored.
+!tests/fixtures/**/*.json
+
 # Local secrets / credentials
 .env
 .env.*
