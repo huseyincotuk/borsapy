@@ -21,6 +21,14 @@ _auth_credentials: dict | None = None
 # Placeholder token sent when no real auth token is configured.
 _ANONYMOUS_AUTH_TOKEN = "unauthorized_user_token"
 
+#: Browser User-Agent for the WebSocket handshake. TradingView rejects
+#: non-browser WS clients (canlı gözlem 2026-12-07). Used for the WS header
+#: only; the HTTP client keeps the library UA.
+_WS_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 # Pinned environment variable names for the lazy environment bootstrap.
 _ENV_SESSION_VAR = "TRADINGVIEW_SESSION"
 _ENV_SESSION_SIGN_VAR = "TRADINGVIEW_SESSION_SIGN"
@@ -185,6 +193,10 @@ class TradingViewProvider(BaseProvider):
     """
 
     WS_URL = "wss://data.tradingview.com/socket.io/websocket"
+    #: Authenticated (premium) sessions must connect here: the ``data`` host
+    #: answers them with a ``redirect_to_pro`` packet and closes the socket
+    #: with code 1000 without serving the request (canlı gözlem 2026-12-07).
+    WS_PRO_URL = "wss://prodata.tradingview.com/socket.io/websocket"
     ORIGIN = "https://www.tradingview.com"
 
     # TradingView timeframe mapping (interval -> TradingView format)
@@ -413,6 +425,23 @@ class TradingViewProvider(BaseProvider):
         # (c) Unchanged anonymous default.
         return _ANONYMOUS_AUTH_TOKEN
 
+    def _ws_url(self, auth_token: str) -> str:
+        """Return the WebSocket endpoint matching ``auth_token``.
+
+        Real (premium) tokens go to ``prodata`` — the ``data`` host sends
+        ``redirect_to_pro`` and closes with code 1000 for them (canlı gözlem
+        2026-12-07); the anonymous placeholder keeps the ``data`` host.
+        The handshake additionally requires the ``from=chart/`` and a
+        ``date`` query parameters.
+        """
+        host = self.WS_URL if auth_token == _ANONYMOUS_AUTH_TOKEN else self.WS_PRO_URL
+        now = datetime.now()
+        return f"{host}?from=chart%2F&date={now.year}_{now.month}_{now.day}&type=chart"
+
+    def _ws_headers(self) -> dict:
+        """WS handshake headers: TradingView expects a browser-like client."""
+        return {"Origin": self.ORIGIN, "User-Agent": _WS_USER_AGENT}
+
     def _generate_session_id(self, prefix: str = "cs") -> str:
         """Generate a random session ID."""
         chars = string.ascii_lowercase + string.digits
@@ -506,6 +535,9 @@ class TradingViewProvider(BaseProvider):
         bars = self._calculate_bars(period, interval, start, end)
 
         chart_session = self._generate_session_id("cs")
+        # Token is resolved before the handshake: the WebSocket host itself
+        # depends on the token type (prodata vs. data, see _ws_url).
+        auth_token = self._get_auth_token()
 
         # Collected data
         periods = {}
@@ -557,7 +589,6 @@ class TradingViewProvider(BaseProvider):
 
         def on_open(ws):
             # 1. Set auth token (authenticated or unauthorized)
-            auth_token = self._get_auth_token()
             ws.send(self._create_message("set_auth_token", [auth_token]))
 
             # 2. Create chart session
@@ -592,11 +623,11 @@ class TradingViewProvider(BaseProvider):
 
         # Connect and fetch data
         ws = websocket.WebSocketApp(
-            f"{self.WS_URL}?type=chart",
+            self._ws_url(auth_token),
             on_open=on_open,
             on_message=on_message,
             on_error=on_error,
-            header={"Origin": self.ORIGIN},
+            header=self._ws_headers(),
         )
 
         # Run with timeout
@@ -671,6 +702,9 @@ class TradingViewProvider(BaseProvider):
         # selected and sent for THIS WebSocket invocation. Only ever holds
         # one of the fixed category strings; never the token itself.
         auth_transport = "unknown"
+        # Token resolved before the handshake: the WebSocket host depends on
+        # the token type (prodata vs. data, see _ws_url).
+        auth_token = self._get_auth_token()
 
         def on_message(ws, message):
             nonlocal raw_data, data_complete, error_msg
@@ -699,7 +733,6 @@ class TradingViewProvider(BaseProvider):
         def on_open(ws):
             nonlocal auth_transport
             # 1. Set auth token (authenticated or unauthorized)
-            auth_token = self._get_auth_token()
             # Classify the token type selected for this exact request.
             # Fixed category string only; the token value never flows
             # into auth_transport.
@@ -727,11 +760,11 @@ class TradingViewProvider(BaseProvider):
             error_msg = str(error)
 
         ws = websocket.WebSocketApp(
-            f"{self.WS_URL}?type=chart",
+            self._ws_url(auth_token),
             on_open=on_open,
             on_message=on_message,
             on_error=on_error,
-            header={"Origin": self.ORIGIN},
+            header=self._ws_headers(),
         )
 
         import threading
