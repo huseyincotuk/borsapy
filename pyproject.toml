@@ -73,6 +73,17 @@ Documentation = "https://github.com/saidsurucu/borsapy#readme"
 Repository = "https://github.com/saidsurucu/borsapy"
 Issues = "https://github.com/saidsurucu/borsapy/issues"
 
+# `tradingview-screener` 3.2.2 was removed from the PyPI index (simple page is
+# 404 as of 2026-12) and the upstream GitHub repo is gone too, so a fresh
+# `uv lock` can no longer resolve it from the registry. The original 3.2.2
+# wheel is still served by files.pythonhosted.org; pin its exact URL so fresh
+# environments and CI keep building. Expected sha256 of the wheel (from the
+# last registry-based uv.lock, re-verified on 2026-12-07):
+#   e2e46332c1c4102ea2eb986538b0e3a901731804b5084be091c9af317fb2d9f6
+# Do not rotate this URL without re-verifying that hash.
+[tool.uv.sources]
+tradingview-screener = { url = "https://files.pythonhosted.org/packages/78/f9/4a19f4eb7fc69dd4e41f8855761854bde511c1342124815af8815fc08e11/tradingview_screener-3.2.2-py3-none-any.whl" }
+
 [tool.hatch.build.targets.wheel]
 packages = ["borsapy"]
 
